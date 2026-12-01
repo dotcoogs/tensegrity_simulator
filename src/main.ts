@@ -1281,7 +1281,8 @@ const setupMarsAtmosphere = (scene: BABYLON.Scene, env: MoonEnvironment) => {
   
 const setupWorld = async (scene: BABYLON.Scene, moon: MoonEnvironment) => {
   try {
-  const file = import.meta.env.BASE_URL + (PLANET === "mars" ? "mars_terrain.glb" : "moon_terrain.glb");    const result = await BABYLON.ImportMeshAsync(file, scene);
+  const file = import.meta.env.BASE_URL + (PLANET === "mars" ? "mars_terrain.glb" : "moon_terrain.glb");  
+    const result = await BABYLON.ImportMeshAsync(file, scene);
     const terrain = result.meshes.find((m) => m.getTotalVertices() > 0)!;
     // NOTE: no createNormals here - the .glb already has correct normals
 
