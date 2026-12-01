@@ -45,6 +45,16 @@ export const MATERIALS: Materials[] = [
     use: "both",
     note: "Heavy baseline for comparison.",
   },
+    
+      {
+    id: "steel-textbook",
+    name: "Steel (textbook benchmark)",
+    density: 7862,
+    youngsModulus: 206e9,
+    yieldStrength: 690e6,
+    use: "both",
+    note: "Skelton & de Oliveira §3.2, used for all numerical examples.",
+  },
 ];
 
 export function materialsFor(use: "strut" | "cable" ) : Materials[] {
@@ -196,4 +206,80 @@ export const SECTION_FIELDS : Record < CrossSection ["kind"], FieldSpec[]> ={
         {key : "width", label: "width (m)", default : 0.02},
         {key : "height", label: "height (m)", default : 0.04}
     ],
+}
+
+// ---------- S1: member sizing (Skelton & de Oliveira ch. 2) ----------
+// Bar:   buckling  r = (4 f L² / π³ E)^(1/4)
+// Any:   yielding  r = (f / π σ)^(1/2)
+// The larger radius governs.
+
+export interface MemberSizing {
+  radius: number;                    // m
+  mass: number;                      // kg
+  governs: "buckling" | "yield";
+}
+
+export function sizeMember(
+  force: number,        // N, + tension, − compression
+  length: number,       // m
+  material: Materials,
+  isBar: boolean,
+): MemberSizing {
+  const f = Math.abs(force);
+  const rYield = Math.sqrt(f / (Math.PI * material.yieldStrength));
+
+  let radius = rYield;
+  let governs: MemberSizing["governs"] = "yield";
+
+  if (isBar) {
+    const rBuckle = Math.pow(
+      (4 * f * length * length) / (Math.PI ** 3 * material.youngsModulus),
+      0.25,
+    );
+    if (rBuckle > rYield) {
+      radius = rBuckle;
+      governs = "buckling";
+    }
+  }
+
+  const mass = material.density * Math.PI * radius * radius * length;
+  return { radius, mass, governs };
+}
+
+// ε, eq. (3.11): string-to-bar mass parameter
+export function epsilon(
+  f: number,            // external compressive force f(ℓ0), N
+  l0: number,           // bar length ℓ0, m
+  bar: Materials,       // ρb, E
+  string: Materials,    // ρs, σs
+): number {
+  return (string.density * Math.sqrt(Math.PI * bar.youngsModulus * Math.abs(f)))
+       / (2 * string.yieldStrength * bar.density * l0);
+}
+
+// Utilisation of a member with its ACTUAL section: 1.0 = fails
+export function memberUtilisation(
+  force: number,        // N, + tension, − compression
+  length: number,
+  material: Materials,
+  section: CrossSection,
+  isBar: boolean,
+): number {
+  const f = Math.abs(force);
+  const yieldUse = f / (CrossSectionArea(section) * material.yieldStrength);
+  if (!isBar) return force > 0 ? yieldUse : 0;     // slack string carries nothing
+  const buckleUse = f / bucklingForce(length, material, section);
+  return Math.max(yieldUse, buckleUse);
+}
+
+// Outer width of a section, used to draw it
+export function outerSize(s: CrossSection): number {
+  switch (s.kind) {
+    case "solidCircle":  return s.diameter;
+    case "hollowCircle": return s.outerDiameter;
+    case "solidSquare":
+    case "hollowSquare":
+    case "triangle":     return s.side;
+    case "rectangle":    return Math.max(s.width, s.height);
+  }
 }

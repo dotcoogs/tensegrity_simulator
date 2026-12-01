@@ -1,9 +1,7 @@
-
 import * as BABYLON from "babylonjs";
 import "babylonjs-loaders";
 import "./style.css";
-import { MATERIALS, CrossSectionArea, barMass, bucklingForce, SECTION_FIELDS, type Materials, type CrossSection, getMaterialById, sizeCable } from "./materials";
-import { getStructure, listStructures, type StructureDef } from "./strcture";
+import { MATERIALS, materialsFor, CrossSectionArea, barMass, bucklingForce, SECTION_FIELDS, type Materials, type CrossSection, getMaterialById, sizeCable, sizeMember, outerSize } from "./materials";import { getStructure, listStructures, type StructureDef } from "./strcture";
 import { createMoonEnvironment, type MoonEnvironment } from "./moonEnvironment";
 import { createSubstitutionPanel } from "./substitutionPanel";
 import { substituteAll, type Topology } from "./substitution";
@@ -24,6 +22,7 @@ const PLANET: Planet =
 const G = PLANET === "mars" ? 3.71 : 1.62;   // m/s²                
 const MASS_PER_NODE = 0.05;      // kg
 const PRESTRESS_CABLE = 50;     // N  design prestress: mean cable tension at rest
+const STRUT_SAFETY_FACTOR = 2;   // struts sized for 2× design force → ~50 % use at rest
 const HAND_STIFFNESS = 2000;    // N/m  grip: spring between your hand (or mouse) and the grabbed node
 const HAND_DAMPING = 20;        // N·s/m  grip damping, so a carried structure doesn't bounce on the spring
  
@@ -288,10 +287,9 @@ const heatColor = (x: number) => {
 };
 
 // how loaded member ci is, as a number from 0 (nothing) to 1 (full scale)
-const memberLoad = (ci: number): number => {
+// S5: utilisation of member ci = force / capacity, 1.0 = fails
+const memberUtilisation = (ci: number): number => {
   const c = constraints[ci];
-  if (heatMode === "force") return Math.abs(c.force) / (2 * forceRef);
-  // utilization
   const L = BABYLON.Vector3.Distance(points[c.a].position, points[c.b].position);
   if (c.rigid) {
     const A = CrossSectionArea(currentStrutSection);
@@ -303,15 +301,30 @@ const memberLoad = (ci: number): number => {
   return c.force / (currentCableMaterial.yieldStrength * CrossSectionArea(sec));
 };
 
+// how loaded member ci is, 0 → 1, for the force heat map
+const memberLoad = (ci: number): number =>
+  heatMode === "force" ? Math.abs(constraints[ci].force) / (2 * forceRef) : memberUtilisation(ci);
+
+// S5: utilisation bands from the plan: green < 60 %, amber 60–90 %, red ≥ 90 %
+const USE_GREEN = BABYLON.Color3.FromHexString("#2E9E4F");
+const USE_AMBER = BABYLON.Color3.FromHexString("#F2A900");
+const USE_RED = BABYLON.Color3.FromHexString("#D7191C");
+const useColor = (u: number) => (u < 0.6 ? USE_GREEN : u < 0.9 ? USE_AMBER : USE_RED);
+
 const STRUT_COLOR = new BABYLON.Color3(0.9, 0.4, 0.1);
 const CABLE_COLOR = new BABYLON.Color3(0.9, 0.9, 0.9);
 const updateMemberColors = () => {
   const nStruts = strutMeshes.length;
   const paint = (mesh: BABYLON.Mesh, ci: number, typeColor: BABYLON.Color3) => {
     const mat = mesh.material as BABYLON.StandardMaterial;
-    const col = heatMode === "type" ? typeColor : heatColor(memberLoad(ci));
+        const u = heatMode === "utilization" ? memberUtilisation(ci) : 0;
+    const col = heatMode === "type" ? typeColor
+              : heatMode === "utilization" ? useColor(u)
+              : heatColor(memberLoad(ci));
     mat.diffuseColor = col;
-    mat.emissiveColor = col.scale(heatMode === "type" ? 0.15 : 0.45);   // glows a bit, readable in shadow
+    // a failed member (u ≥ 1) flashes, so a failure can't be missed
+    const flash = u >= 1 ? 0.5 + 0.5 * Math.sin(performance.now() / 120) : 0;
+    mat.emissiveColor = col.scale(heatMode === "type" ? 0.15 : 0.45 + 0.55 * flash);
   };
   strutMeshes.forEach((m, i) => paint(m, i, STRUT_COLOR));
   cableLines.forEach((m, i) => paint(m, nStruts + i, CABLE_COLOR));
@@ -327,6 +340,22 @@ const placeBetween = (mesh: BABYLON.Mesh, a: BABYLON.Vector3, b: BABYLON.Vector3
   if (!mesh.rotationQuaternion) mesh.rotationQuaternion = new BABYLON.Quaternion();
   BABYLON.Quaternion.FromUnitVectorsToRef(BABYLON.Vector3.UpReadOnly, delta.scale(1 / dist), mesh.rotationQuaternion);
 };
+
+// S1: strut thickness from the sizing engine (re-run when the material changes)
+// Drawing = the section you chose (geometry doesn't depend on material)
+const resizeStruts = () => {
+  const d = outerSize(currentStrutSection);
+  strutMeshes.forEach((mesh) => {
+    mesh.scaling.x = d;
+    mesh.scaling.z = d;
+  });
+};
+
+// S1: thinnest solid strut that survives SF × the largest strut force
+const requiredStrutDiameter = (): number =>
+  Math.max(...strutIndexPairs.map((_p, i) =>
+    2 * sizeMember(STRUT_SAFETY_FACTOR * constraints[i].designForce,
+                   strutRestLengths[i], currentStrutMaterial, true).radius));
 
 const updateMeshes = () => {
   strutIndexPairs.forEach(([ia, ib], i) =>
@@ -388,13 +417,26 @@ const updateReadout = () => {
     if (c.rigid) strutPeakCompression = Math.min(strutPeakCompression, c.force);
     else cablePeakTension = Math.max(cablePeakTension, c.force);
   });
+    // S5: peak utilisation, failures and mass, updated every frame
+  let peakU = 0, peakIdx = -1, failed = 0;
+  constraints.forEach((_, ci) => {
+    const u = memberUtilisation(ci);
+    if (u >= 1) failed++;
+    if (u > peakU) { peakU = u; peakIdx = ci; }
+  });
+  const nStruts = strutIndexPairs.length;
+  const peakName = peakIdx < 0 ? "–" : peakIdx < nStruts ? `strut ${peakIdx + 1}` : `cable ${peakIdx - nStruts + 1}`;
+  const mass = ComputeMassBreakdown().total;
   readoutEl.textContent =
     `g=${G} m/s²  m=${MASS_PER_NODE} kg/node\n` +
     `${prestressStatus}\n` +
     `design: mean cable tension ${PRESTRESS_CABLE} N\n` +
     `forces: ${grabMode === "fdm" && fdm ? "FDM, t = q·L" : "elastic, t = EA·(L − L0)/L0"}\n` +   // NEW (FDM)
     `\nMax cable tension: ${cablePeakTension.toFixed(1)} N\n` +
-    `Max strut compression: ${strutPeakCompression.toFixed(1)} N`;
+    `Max strut compression: ${strutPeakCompression.toFixed(1)} N\n` +
+    `Peak use: ${(100 * peakU).toFixed(0)} % (${peakName})\n` +
+    `Mass: ${mass.toFixed(3)} kg` +
+    (failed > 0 ? `\n⚠ ${failed} member(s) FAILED` : "");
 };
  
 // ============================================================
@@ -503,12 +545,13 @@ const buildTensegrityStructure = (scene: BABYLON.Scene, def: StructureDef) => {
     BABYLON.Vector3.Distance(points[a].position, points[b].position)
   );
  
-  strutMeshes = strutIndexPairs.map((_pair, i) => {
+     strutMeshes = strutIndexPairs.map((_pair, i) => {
     const mesh = BABYLON.MeshBuilder.CreateCylinder(
-      `${def.id}_strut${i}`, { height: strutRestLengths[i], diameter: 0.015 }, scene);
+      `${def.id}_strut${i}`, { height: strutRestLengths[i], diameter: 1 }, scene);
     mesh.material = mats.strut.clone(`${def.id}_strutMat${i}`);   // own material → own heat colour
     return mesh;
   });
+  resizeStruts();
  
   cableLines = cableIndexPairs.map((_pair, i) => {
     const mesh = BABYLON.MeshBuilder.CreateCylinder(
@@ -602,9 +645,12 @@ const setupGUI = (scene: BABYLON.Scene) => {
     Array.from(heatRow.children).forEach((c) =>
       c.classList.toggle("active", (c as HTMLElement).dataset.mode === heatMode));
     heatBar.style.display = heatLabels.style.display = heatMode === "type" ? "none" : "";
+        // S5: use view shows the plan's three bands instead of a gradient
+    heatBar.style.background = heatMode === "utilization"
+      ? "linear-gradient(to right, #2E9E4F 0 60%, #F2A900 60% 90%, #D7191C 90% 100%)" : "";
     heatLabels.innerHTML = heatMode === "force"
       ? `<span>0 N</span><span>${forceRef.toFixed(0)} N</span><span>${(2 * forceRef).toFixed(0)} N</span>`
-      : `<span>0 %</span><span>50 %</span><span>100 % = fails</span>`;
+      : `<span>0 %</span><span>60 %</span><span>100 % = fails</span>`;
     const legend = document.getElementById("arrowLegend");
     if (legend) legend.style.display = heatMode === "type" ? "" : "none";
   };
@@ -637,24 +683,33 @@ const setupGUI = (scene: BABYLON.Scene) => {
   });
   card("Structure").appendChild(structRow);
   
-  // --- Material menu ---
-  const btnRow = document.createElement("div");
-  btnRow.className = "gui-list";
-  MATERIALS.forEach((m) => {
-    const btn = document.createElement("button");
-    btn.textContent = m.name;
-    btn.className = "gui-btn";
-    btn.classList.toggle("gold", m.id === currentStrutMaterial.id);
-    btn.addEventListener("click", () => {
-      currentStrutMaterial = m;
-      // highlight the active button
-      Array.from(btnRow.children).forEach((c) => c.classList.remove("gold"));
-      btn.classList.add("gold");
-      updateMassReadout();
+    // --- Material menus: struts and cables (strings) ---
+  const materialMenu = (
+    title: string,
+    use: "strut" | "cable",
+    current: () => Materials,
+    set: (m: Materials) => void,
+  ) => {
+    const row = document.createElement("div");
+    row.className = "gui-list";
+    materialsFor(use).forEach((m) => {
+      const btn = document.createElement("button");
+      btn.textContent = m.name;
+      btn.title = m.note;                          // hover: what it is good for
+      btn.className = "gui-btn";
+      btn.classList.toggle("gold", m.id === current().id);
+      btn.addEventListener("click", () => {
+        set(m);
+        Array.from(row.children).forEach((c) => c.classList.remove("gold"));
+        btn.classList.add("gold");
+        updateMassReadout();                       // new EA, capacities and mass
+      });
+      row.appendChild(btn);
     });
-    btnRow.appendChild(btn);
-  });
-  card("Strut material").appendChild(btnRow);
+    card(title).appendChild(row);
+  };
+  materialMenu("Strut material", "strut", () => currentStrutMaterial, (m) => (currentStrutMaterial = m));
+  materialMenu("Cable material", "cable", () => currentCableMaterial, (m) => (currentCableMaterial = m));
  
   // --- Cross-section menu ---
   const sectionCard = card("Cross-section");
@@ -685,9 +740,18 @@ const setupGUI = (scene: BABYLON.Scene) => {
     return obj as CrossSection;
   };
  
-  const onSectionChange = () => {
-    currentStrutSection = readSection();
+    const onSectionChange = () => {
+    const next = readSection();
+    let area = 0;
+    try {
+      area = CrossSectionArea(next);   // throws if wall ≥ radius
+    } catch {
+      return;                          // half-typed value: keep the last valid section
+    }
+    if (!(area > 0)) return;           // "", "0.", NaN → zero area → EA = 0
+    currentStrutSection = next;
     updateMassReadout();
+    resizeStruts();
   };
  
   const renderFields = (kind: CrossSection["kind"]) => {
@@ -713,6 +777,18 @@ const setupGUI = (scene: BABYLON.Scene) => {
     renderFields(shapeSelect.value as CrossSection["kind"]);
     onSectionChange();
   });
+
+    const sizeBtn = document.createElement("button");
+  sizeBtn.textContent = "Auto-size struts";
+  sizeBtn.className = "gui-btn";
+  sizeBtn.addEventListener("click", () => {
+    const d = requiredStrutDiameter();
+    shapeSelect.value = "solidCircle";
+    renderFields("solidCircle");
+    shapeFields.querySelector("input")!.value = d.toFixed(4);
+    onSectionChange();               // section → physics, readouts, drawing
+  });
+  sectionCard.appendChild(sizeBtn);
  
   renderFields(shapeSelect.value as CrossSection["kind"]);
   onSectionChange();
@@ -1205,8 +1281,7 @@ const setupMarsAtmosphere = (scene: BABYLON.Scene, env: MoonEnvironment) => {
   
 const setupWorld = async (scene: BABYLON.Scene, moon: MoonEnvironment) => {
   try {
-    const file = PLANET === "mars" ? "/mars_terrain.glb" : "/moon_terrain.glb";
-    const result = await BABYLON.ImportMeshAsync(file, scene);
+  const file = import.meta.env.BASE_URL + (PLANET === "mars" ? "mars_terrain.glb" : "moon_terrain.glb");    const result = await BABYLON.ImportMeshAsync(file, scene);
     const terrain = result.meshes.find((m) => m.getTotalVertices() > 0)!;
     // NOTE: no createNormals here - the .glb already has correct normals
 
@@ -1229,12 +1304,11 @@ const setupWorld = async (scene: BABYLON.Scene, moon: MoonEnvironment) => {
       moon.sun.direction = new BABYLON.Vector3(-0.8, -0.15, 0.58).normalize();
       moon.sun.intensity = 2.7;
       moon.fill.intensity = 0.14;
-      const stars = new BABYLON.PhotoDome("realStars", "/starmap_4k.jpg", { size: 10000 }, scene);
+      const stars = new BABYLON.PhotoDome("realStars", `${import.meta.env.BASE_URL}starmap_4k.jpg`, { size: 10000 }, scene);
       stars.mesh.isPickable = false;
       stars.rotation.x = Math.PI;   // south celestial pole overhead
     } else {
       // Mars: butterscotch sky, dust haze, warm light, softer shadows
-      const sky = new BABYLON.Color3(0.80, 0.62, 0.45);
       groundMat.diffuseColor = new BABYLON.Color3(0.80, 0.50, 0.33);
       moon.sun.direction = new BABYLON.Vector3(-0.5, -0.6, 0.6).normalize();
       moon.sun.intensity = 2.2;

@@ -272,3 +272,55 @@ export function step(nodes: PNode[], members: PMember[], dt: number, o: StepOpti
     nd.prevPosition.z = nd.position.z - h * v[3 * i + 2];
   });
 }
+// ------------------------------------------------------------
+// S2: member forces under external loads (least-norm solve)
+// ------------------------------------------------------------
+// Equilibrium: A q = −w   (A as in designPrestress, q = force densities, w = nodal loads)
+// Least-norm solution q = A⁺(−w), built from the eigenvectors of AᵀA with λ ≠ 0.
+// Any self-stress state can be added to it: q + c·q_s is still in equilibrium.
+export function solveLoaded(
+  nodes: V3[],
+  members: { a: number; b: number }[],
+  loads: V3[],  
+  fixed : Set<number>= new Set (), //Supports : their reaction are unknown            
+): { forces: number[]; residual: number } {
+  const b = members.length;
+  const A: number[][] = Array.from({ length: 3 * nodes.length }, () => new Array(b).fill(0));
+  members.forEach((m, k) => {
+    const d = [nodes[m.b].x - nodes[m.a].x, nodes[m.b].y - nodes[m.a].y, nodes[m.b].z - nodes[m.a].z];
+    for (let i = 0; i < 3; i++) {
+      A[3 * m.a + i][k] = d[i];
+      A[3 * m.b + i][k] = -d[i];
+    }
+  });
+  const rhs = loads.flatMap((w) => [-w.x, -w.y, -w.z]);
+
+    // supports: drop the equilibrium equations of fixed nodes (zero rows add nothing to AᵀA)
+  fixed.forEach((n) => {
+    for (let i = 0; i < 3; i++) { A[3 * n + i].fill(0); rhs[3 * n + i] = 0; }
+  });
+
+  // AᵀA and Aᵀ·rhs
+  const AtA = Array.from({ length: b }, (_, p) =>
+    Array.from({ length: b }, (_, c) => A.reduce((s, row) => s + row[p] * row[c], 0)));
+  const Atr = Array.from({ length: b }, (_, p) =>
+    A.reduce((s, row, i) => s + row[p] * rhs[i], 0));
+
+  // q = Σ over non-zero λ of  v · (vᵀ Aᵀ rhs) / λ
+  const { values, vectors } = jacobiEigen(AtA);
+  const vMax = Math.max(...values.map(Math.abs));
+  const q = new Array(b).fill(0);
+  values.forEach((lam, j) => {
+    if (Math.abs(lam) < 1e-9 * vMax) return;      // null space = self-stress: skip
+    const v = vectors.map((row) => row[j]);
+    const c = v.reduce((s, vk, k) => s + vk * Atr[k], 0) / lam;
+    v.forEach((vk, k) => (q[k] += c * vk));
+  });
+
+  // forces t = q·L, and how well A q = −w holds
+  const forces = members.map((m, k) =>
+    q[k] * len(nodes[m.b].x - nodes[m.a].x, nodes[m.b].y - nodes[m.a].y, nodes[m.b].z - nodes[m.a].z));
+  const residual = Math.max(...A.map((row, i) =>
+    Math.abs(row.reduce((s, x, k) => s + x * q[k], 0) - rhs[i])));
+  return { forces, residual };
+}

@@ -24,54 +24,177 @@ export interface StructureDef {
   loadNodes?: number[];
 }
 
-export const structureCatalogue: Record<string, StructureDef> = {
-  /* ------------------------------------------------------------------ *
-   * 3-STRUT PRISM  —  6 nodes, 3 struts, 9 cables
-   * Classic twisted triangular prism. Self-stressed at the twist angle.
-   * ------------------------------------------------------------------ */
-  prism3: {
-    id: "prism3",
-    name: "3-Strut Prism",
-    params: { radius: 0.2, height: 0.3, twist: Math.PI / 6, startY: 0.1 },   // bottom on the floor
-    generatePoints: ({ radius, height, twist, startY }) => {
-      const bottomPos = [0, 1, 2].map((i) => {
-        const angle = (i * 2 * Math.PI) / 3;
-        return new BABYLON.Vector3(
-          radius * Math.cos(angle),
-          startY,
-          radius * Math.sin(angle)
-        );
-      });
-      const topPos = [0, 1, 2].map((i) => {
-        const angle = (i * 2 * Math.PI) / 3 + twist;
-        return new BABYLON.Vector3(
-          radius * Math.cos(angle),
-          startY + height,
-          radius * Math.sin(angle)
-        );
-      });
-      return [...bottomPos, ...topPos];
+/* ------------------------------------------------------------------ *
+ * S4: regular p-bar prism, any p ≥ 3
+ * Twist computed, not hard-coded: α = π/2 − π/p (Skelton & de Oliveira §1)
+ * Nodes 0…p−1 = bottom ring, p…2p−1 = top ring.
+ * ------------------------------------------------------------------ */
+export function makePrism(p: number): StructureDef {
+  const bottom = Array.from({ length: p }, (_, i) => i);   // 0 … p−1
+  const next = (i: number) => (i + 1) % p;
+
+  return {
+    id: `prism${p}`,
+    name: `${p}-Strut Prism`,
+    params: { radius: 0.2, height: 0.3, startY: 0.1 },      // bottom on the floor
+    generatePoints: ({ radius, height, startY }) => {
+      const alpha = Math.PI / 2 - Math.PI / p;
+      const at = (i: number, y: number, twist: number) => {
+        const a = (2 * Math.PI * i) / p + twist;
+        return new BABYLON.Vector3(radius * Math.cos(a), y, radius * Math.sin(a));
+      };
+      return [
+        ...bottom.map((i) => at(i, startY, 0)),              // bottom ring
+        ...bottom.map((i) => at(i, startY + height, alpha)), // top ring, twisted by α
+      ];
     },
-    strutIndexPairs: [
-      [0, 4],
-      [1, 5],
-      [2, 3],
-    ],
+    strutIndexPairs: bottom.map((i) => [i, p + next(i)] as [number, number]),
     cableIndexPairs: [
-      [3, 4],
-      [4, 5],
-      [5, 3], // top triangle
-      [0, 1],
-      [1, 2],
-      [2, 0], // bottom triangle
-      [0, 3],
-      [1, 4],
-      [2, 5], // verticals
+      ...bottom.map((i) => [p + i, p + next(i)] as [number, number]),  // top ring
+      ...bottom.map((i) => [i, next(i)] as [number, number]),          // bottom ring
+      ...bottom.map((i) => [i, p + i] as [number, number]),            // verticals
     ],
     anchors: [],          // free: nothing bolted down, grab it like a real object
     selfStressed: true,
-  },
+  };
+}
 
+/* ------------------------------------------------------------------ *
+ * S4: stacked prism column (§3.7): n regular p-bar prisms, class 2
+ * Unit k's top ring IS unit k+1's bottom ring (shared nodes).
+ * Unit length ℓn = ℓ0 / n; each ring twisted a further α = π/2 − π/p.
+ * Node index: ring k (0…n), position i (0…p−1) → k·p + i
+ * ------------------------------------------------------------------ */
+export function makeColumn(p: number, n: number): StructureDef {
+  const idx = (ring: number, i: number) => ring * p + (i % p);
+  const units = Array.from({ length: n }, (_, k) => k);        // 0 … n−1
+  const rings = Array.from({ length: n + 1 }, (_, k) => k);    // 0 … n
+  const side = Array.from({ length: p }, (_, i) => i);         // 0 … p−1
+
+  return {
+    id: `column${p}x${n}`,
+    name: `${p}-Bar Column ×${n}`,
+    params: { radius: 0.15, length: 1.2, startY: 0.1 },        // length = ℓ0
+    generatePoints: ({ radius, length, startY }) => {
+      const alpha = Math.PI / 2 - Math.PI / p;
+      return rings.flatMap((k) => side.map((i) => {
+        const a = (2 * Math.PI * i) / p + k * alpha;
+        return new BABYLON.Vector3(radius * Math.cos(a), startY + (k * length) / n, radius * Math.sin(a));
+      }));
+    },
+    strutIndexPairs: units.flatMap((k) =>
+      side.map((i) => [idx(k, i), idx(k + 1, i + 1)] as [number, number])),
+    cableIndexPairs: [
+      ...rings.flatMap((k) =>                                   // one ring of strings per level
+        side.map((i) => [idx(k, i), idx(k, i + 1)] as [number, number])),
+      ...units.flatMap((k) =>                                   // verticals in each unit
+        side.map((i) => [idx(k, i), idx(k + 1, i)] as [number, number])),
+    ],
+    anchors: [],
+    selfStressed: true,
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * S4: planar Michell topology of order q (Ch. 4, §4.1)
+ * Node n_ik (i, k ≥ 0, i + k ≤ q): radius r0·a^(i+k), angle (i − k)φ
+ * a = sin β / sin(β + φ)   (eq. 4.2)
+ * Two member families: n_ik → n_(i+1)k (bars), n_ik → n_i(k+1) (strings)
+ * Support = innermost ring (i + k = q); load at n00
+ * ------------------------------------------------------------------ */
+export function michellGH(phi: number, beta: number) {      // eq. 4.17
+  return {
+    g: 1 + Math.tan(beta) / Math.tan(beta + phi),
+    h: Math.sin(phi) / (Math.cos(beta) * Math.sin(beta + phi)),
+  };
+}
+
+export function makeMichell(q: number, phi = Math.PI / 16, beta = Math.PI / 6): StructureDef {
+  const a = Math.sin(beta) / Math.sin(beta + phi);
+  const ik: [number, number][] = [];                         // node list, n00 first
+  for (let s = 0; s <= q; s++) for (let i = s; i >= 0; i--) ik.push([i, s - i]);
+  const idx = (i: number, k: number) => ik.findIndex(([x, y]) => x === i && y === k);
+
+  const bars: [number, number][] = [];
+  const strings: [number, number][] = [];
+  ik.forEach(([i, k]) => {
+    if (i + k >= q) return;                                  // outer ring: no members beyond
+    bars.push([idx(i, k), idx(i + 1, k)]);
+    strings.push([idx(i, k), idx(i, k + 1)]);
+  });
+
+  return {
+    id: `michell${q}`,
+    name: `Michell q=${q}`,
+    params: { r0: 0.6, startY: 0.8 },
+    generatePoints: ({ r0, startY }) => ik.map(([i, k]) => {
+      const r = r0 * Math.pow(a, i + k);
+      const ang = (i - k) * phi;
+      return new BABYLON.Vector3(r * Math.cos(ang), startY + r * Math.sin(ang), 0);
+    }),
+    strutIndexPairs: bars,
+    cableIndexPairs: strings,
+    anchors: ik.map(([i, k], n) => (i + k === q ? n : -1)).filter((n) => n >= 0),
+    selfStressed: false,                                     // carries force only when loaded
+    loadNodes: [0],                                          // n00
+  };
+}
+
+/* ------------------------------------------------------------------ *
+ * S4/S6: T-Bar self-similar column, n iterations (§3.2.2, Fig. 3.7)
+ * Each bar is replaced by a T-Bar unit of the same length: two half bars
+ * along the axis, two cross bars ℓv = (ℓ/2) tan α at the midpoint,
+ * four strings from the cross tips to the ends. Repeat on the half bars.
+ * Bars after n iterations: 2ⁿ (axis) + Σ 2ⁱ (cross) = 3·2ⁿ − 2   (p. 110)
+ * Planar (x, y). Topology built once, for a unit length.
+ * ------------------------------------------------------------------ */
+export function makeTBarColumn(n: number, alpha = Math.atan(0.25)): StructureDef {
+  type P = { x: number; y: number };
+  const pts: P[] = [];
+  const struts: [number, number][] = [];
+  const cables: [number, number][] = [];
+  const add = (p: P) => pts.push(p) - 1;          // returns the new node's index
+
+  const build = (a: number, b: number, level: number) => {
+    if (level === 0) { struts.push([a, b]); return; }    // smallest bar: keep it
+    const A = pts[a], B = pts[b];
+    const half = Math.hypot(B.x - A.x, B.y - A.y) / 2;
+    const ux = -(B.y - A.y) / (2 * half);                // unit vector ⟂ to the bar
+    const uy = (B.x - A.x) / (2 * half);
+    const lv = half * Math.tan(alpha);                   // ℓv = (ℓ/2) tan α
+    const m = add({ x: (A.x + B.x) / 2, y: (A.y + B.y) / 2 });
+    const c1 = add({ x: pts[m].x + ux * lv, y: pts[m].y + uy * lv });
+    const c2 = add({ x: pts[m].x - ux * lv, y: pts[m].y - uy * lv });
+    struts.push([m, c1], [m, c2]);                       // the two cross bars
+    cables.push([a, c1], [c1, b], [a, c2], [c2, b]);     // the four strings
+    build(a, m, level - 1);                              // replace each half bar
+    build(m, b, level - 1);
+  };
+  build(add({ x: 0, y: 0 }), add({ x: 0, y: 1 }), n);   // unit length bar
+
+  return {
+    id: `tbarcol${n}`,
+    name: `T-Bar Column n=${n}`,
+    params: { length: 1, startY: 0.3 },                  // length = ℓ0
+    generatePoints: ({ length, startY }) =>
+      pts.map((p) => new BABYLON.Vector3(p.x * length, startY + p.y * length, 0)),
+    strutIndexPairs: struts,
+    cableIndexPairs: cables,
+    anchors: [],
+    selfStressed: true,
+  };
+}
+
+
+export const structureCatalogue: Record<string, StructureDef> = {
+ prism3 : makePrism(3), 
+ prism4 : makePrism(4),
+ prism6 : makePrism(6),
+ prism8 : makePrism(8),
+
+ column3x3 : makeColumn(3,3),
+
+tbarcol2 : makeTBarColumn(2),
   /* ------------------------------------------------------------------ *
    * T-BAR  —  7 nodes, 6 struts, 12i addes  cables
    * Longitudinal bar split at its midpoint (node 1), with a transverse
